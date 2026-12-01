@@ -1,0 +1,6 @@
+# Local environment files
+
+node_modules 
+dist/
+.env
+.env.*
