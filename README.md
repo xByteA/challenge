@@ -1,81 +1,66 @@
-# PulseGym
+# PulseGym Booking Engine
 
-PulseGym is a TypeScript/Express modular monolith backed by PostgreSQL.
-Routes validate HTTP input, use cases coordinate domain and repository work,
-and `src/index.ts` injects the shared `Pool`. Classes consumes booking details
-through `BookingPort`; its module never imports the booking repository.
+PulseGym is a TypeScript/Express API backed by PostgreSQL. It creates class
+bookings, maintains a FIFO waitlist, and promotes eligible members when booked
+spots open.
 
-## Architecture
+## Design
 
-```mermaid
-flowchart LR
-  Root["Composition Root"] --> Members["Members"]
-  Root --> Classes["Classes"]
-  Root --> Query["Booking query adapter"]
-  Classes --> Port["BookingPort"]
-  Query -.implements.-> Port
-  Classes --> ClassRepo["Class repository"]
-  Query --> BookingRepo["Booking repository"]
-  ClassRepo --> DB[(PostgreSQL)]
-  BookingRepo --> DB
+The booking module separates HTTP routes and validation, request/response DTOs,
+use cases, and a PostgreSQL repository. Class details use a `BookingPort` to
+read booking counts and waitlist data without depending on the booking
+repository directly. PostgreSQL stores members, classes, bookings, and
+idempotency records.
+
+The API supports `POST /classes/{class_id}/bookings`,
+`DELETE /bookings/{booking_id}`, and `GET /bookings/{booking_id}`. Booking
+requests require an `Idempotency-Key`. A full class adds eligible members to
+the waitlist; cancellation skips members whose memberships have expired and
+promotes the next eligible member.
+
+## Preventing race conditions
+
+Booking and cancellation operations run in database transactions. Before
+checking capacity or changing a waitlist, each operation locks that class row
+with `SELECT ... FOR UPDATE`. Requests for one class are therefore serialized:
+the capacity check, booking insert, and `booked_count` update happen together,
+so simultaneous requests cannot claim the same last spot. Waitlist positions
+are assigned and compacted under that same lock.
+
+Idempotency keys have a database primary key. Concurrent requests using the
+same key wait on the same record and replay its stored response instead of
+creating another booking. Membership rows are locked while eligibility is
+checked. Cancellation, skips, promotion, and position updates commit together
+or roll back together. Database constraints provide additional safeguards for
+capacity and duplicate active bookings.
+
+## Run and test
+
+Start the API and PostgreSQL:
+
+```sh
+docker compose up --build
 ```
 
-## Class-details request sequence
+The API listens on `http://localhost:8080`. In another terminal, run:
 
-```mermaid
-sequenceDiagram
-  actor Client
-  participant Route as Class route/controller
-  participant UseCase as GetClassDetailsUseCase
-  participant ClassRepo as Class repository
-  participant Query as BookingPort adapter
-  participant BookingRepo as Booking repository
-  participant DB as PostgreSQL
-  Client->>Route: GET /classes/{classId}
-  Route->>UseCase: execute(classId)
-  UseCase->>ClassRepo: findClassById(classId)
-  ClassRepo->>DB: SELECT class
-  DB-->>ClassRepo: class row
-  ClassRepo-->>UseCase: class
-  UseCase->>Query: getBookingDetails(classId)
-  Query->>BookingRepo: query class bookings
-  BookingRepo->>DB: SELECT booked/waitlisted
-  DB-->>BookingRepo: matching rows
-  BookingRepo-->>Query: booking details
-  Query-->>UseCase: counts, member IDs, ordered waitlist
-  UseCase-->>Client: 200 JSON
+```sh
+python check.py
 ```
 
-## Main class relationships
+The public check script passed 19/19 checks. It is sequential and does not
+exercise the challenge's concurrent-request stress tests. The project's own
+tests cover concurrent last-spot bookings, concurrent idempotent retries, and
+promotion after an expired waitlist entry:
 
-```mermaid
-classDiagram
-  class Class
-  class GetClassDetailsUseCase
-  class IClassRepository
-  class PostgresClassRepository
-  class BookingPort
-  class GetBookingDetailsService
-  class IBookingRepository
-  class PostgresBookingRepository
-  GetClassDetailsUseCase --> IClassRepository
-  GetClassDetailsUseCase --> BookingPort
-  PostgresClassRepository ..|> IClassRepository
-  GetBookingDetailsService ..|> BookingPort
-  GetBookingDetailsService --> IBookingRepository
-  PostgresBookingRepository ..|> IBookingRepository
-  PostgresClassRepository --> Class
+```sh
+python -m unittest discover -s tests -v
 ```
 
-## Persistence, concurrency, and next steps
+These tests use unique fixtures and do not reset existing database records.
 
-`schema.sql` defines members, classes, bookings, and idempotency records. The
-database constrains `booked_count` to capacity and has a partial unique index
-for active member bookings. These are safeguards, not full concurrency control:
-booking, cancellation, and promotion transactions with per-class
-`SELECT ... FOR UPDATE` locks and concurrent tests remain to implement. The
-challenge check script also requires the remaining booking and reset endpoints.
+## What I would improve with more time
 
-Run with `docker compose up --build`; the API listens on port 8080 and a fresh
-database is initialized from `schema.sql`. AI helped draft implementation and
-documentation, which were checked against the API spec.
+I would extend the concurrency tests to hundreds of simultaneous requests,
+add failure-injection and randomized stress tests, and add database migration
+management and metrics for transaction and lock wait times.

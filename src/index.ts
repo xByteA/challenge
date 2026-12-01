@@ -20,6 +20,16 @@ const port: number= Number(process.env.PORT) ||8080
 
 app.use(express.json())
 
+app.post("/admin/reset", async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        await connectionPool.query(
+            "TRUNCATE TABLE bookings, idempotency_records, classes, members RESTART IDENTITY CASCADE"
+        );
+        res.status(204).end();
+    } catch (error) {
+        next(error);
+    }
+});
 
 // members route
 const memberModule = createMemberModule(connectionPool);
@@ -30,6 +40,7 @@ app.use(healthRouter);
 const bookingModule = createBookingModule(connectionPool);
 const classModule= ClassModule(connectionPool, bookingModule.bookingPort)
 app.use("/classes", classModule.ClassRouter);
+app.use("/", bookingModule.bookingRouter);
 
 
 app.get("/", (req: Request, res: Response, next: NextFunction)=>{
